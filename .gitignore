@@ -35,7 +35,8 @@ data/images/*
 !data/images/zidane.jpg
 !data/images/bus.jpg
 !data/*.sh
-
+*.zip
+*.7zgit reset --soft HEAD~1
 results*.csv
 
 # Datasets -------------------------------------------------------------------------------------------------------------
@@ -215,6 +216,7 @@ Temporary Items
 .html  # Bokeh Plots
 .pg  # TensorFlow Frozen Graphs
 .avi # videos
+
 
 # Sensitive or high-churn files:
 .idea/**/dataSources/
