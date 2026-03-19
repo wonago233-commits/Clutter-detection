@@ -49,7 +49,8 @@ from models.common import (
     GhostConv,
     Proto,
     CoordAtt,
-    C3_CA
+    C3_CA,
+    ECA,
 )
 from models.experimental import MixConv2d
 from utils.autoanchor import check_anchor_order
@@ -423,7 +424,8 @@ def parse_model(d, ch):
             DWConvTranspose2d,
             C3x,
             CoordAtt,
-            C3_CA
+            C3_CA,
+            ECA,
         }:
             c1, c2 = ch[f], args[0]
             if c2 != no:  # if not output
