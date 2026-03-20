@@ -19,8 +19,8 @@ nc: 4
 names:
   0: Sea
   1: Ground
-  2: Ionospheric
-  3: RFI
+  2: RFI
+  3: Ionospheric
 
 
 
