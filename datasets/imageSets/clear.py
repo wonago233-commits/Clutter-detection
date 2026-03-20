@@ -1,6 +1,6 @@
 import os
 
-root = r"D:/yolov5/datasets/imageSets"   # 数据集根目录
+root = r"/home/huangda508/wwj/Clutter-detection/datasets/imageSets"   # 数据集根目录
 
 folders = ["train", "val", "test"]
 
@@ -20,7 +20,7 @@ for folder in folders:
                     parts = line.strip().split()
 
                     if len(parts) >= 6:
-                        del parts[5]   # 删除第6列
+                        del parts[5]   
 
                     new_lines.append(" ".join(parts))
 
