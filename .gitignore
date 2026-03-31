@@ -22,6 +22,9 @@
 *.cfg
 !setup.cfg
 !cfg/yolov3*.cfg
+# 但允许这个文件夹
+!wwj-results/
+!wwj-results/*.png
 
 storage.googleapis.com
 runs/*
