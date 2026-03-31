@@ -51,6 +51,17 @@ from models.common import (
     CoordAtt,
     C3_CA,
     ECA,
+    SE,
+    CBAM,
+    BiFPN_Add2,
+    BiFPN_Add3,
+    SimAM,
+    DCNv1Conv,
+    DCNv2Conv,
+    SPDConv,
+    SpaceToDepth,
+    
+
 )
 from models.experimental import MixConv2d
 from utils.autoanchor import check_anchor_order
@@ -79,7 +90,7 @@ class Detect(nn.Module):
     dynamic = False  # force grid reconstruction
     export = False  # export mode
 
-    def __init__(self, nc=80, anchors=(), ch=(), inplace=True):
+    def __init__(self, nc=4, anchors=(), ch=(), inplace=True):
         """Initializes YOLOv5 detection layer with specified classes, anchors, channels, and inplace operations."""
         super().__init__()
         self.nc = nc  # number of classes
@@ -133,7 +144,7 @@ class Detect(nn.Module):
 class Segment(Detect):
     """YOLOv5 Segment head for segmentation models, extending Detect with mask and prototype layers."""
 
-    def __init__(self, nc=80, anchors=(), nm=32, npr=256, ch=(), inplace=True):
+    def __init__(self, nc=4, anchors=(), nm=32, npr=256, ch=(), inplace=True):
         """Initializes YOLOv5 Segment head with options for mask count, protos, and channel adjustments."""
         super().__init__(nc, anchors, ch, inplace)
         self.nm = nm  # number of masks
@@ -426,6 +437,12 @@ def parse_model(d, ch):
             CoordAtt,
             C3_CA,
             ECA,
+            SE,
+            CBAM,
+            SimAM,
+            DCNv1Conv,
+            DCNv2Conv,
+            SPDConv,
         }:
             c1, c2 = ch[f], args[0]
             if c2 != no:  # if not output
@@ -448,10 +465,13 @@ def parse_model(d, ch):
                 args[3] = make_divisible(args[3] * gw, ch_mul)
         elif m is Contract:
             c2 = ch[f] * args[0] ** 2
+        elif m in [BiFPN_Add2, BiFPN_Add3]:#添加BiFPN
+            c2 = max([ch[x] for x in f])
         elif m is Expand:
             c2 = ch[f] // args[0] ** 2
         else:
             c2 = ch[f]
+       
 
         m_ = nn.Sequential(*(m(*args) for _ in range(n))) if n > 1 else m(*args)  # module
         t = str(m)[8:-2].replace("__main__.", "")  # module type
@@ -468,7 +488,7 @@ def parse_model(d, ch):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cfg", type=str, default="yolov5s_CA.yaml", help="model.yaml")
+    parser.add_argument("--cfg", type=str, default="yolov5s.yaml", help="model.yaml")
     parser.add_argument("--batch-size", type=int, default=1, help="total batch size for all GPUs")
     parser.add_argument("--device", default="", help="cuda device, i.e. 0 or 0,1,2,3 or cpu")
     parser.add_argument("--profile", action="store_true", help="profile model speed")

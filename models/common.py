@@ -21,6 +21,8 @@ import torch
 import torch.nn as nn
 from PIL import Image
 from torch.cuda import amp
+from torchvision.ops import DeformConv2d
+from torchvision.ops import DeformConv2d, deform_conv2d
 
 # Import 'ultralytics' package or install if missing
 try:
@@ -1251,3 +1253,291 @@ class ECA(nn.Module):
         y = self.sigmoid(y)
 
         return x * y.expand_as(x)
+
+class SE(nn.Module):
+    def __init__(self, c1, c2, r=16):
+        super(SE, self).__init__()
+        self.avgpool = nn.AdaptiveAvgPool2d(1)
+        self.l1 = nn.Linear(c1, c1 // r, bias=False)
+        self.relu = nn.ReLU(inplace=True)
+        self.l2 = nn.Linear(c1 // r, c1, bias=False)
+        self.sig = nn.Sigmoid()
+    def forward(self, x):
+        print(x.size())
+        b, c, _, _ = x.size()
+        y = self.avgpool(x).view(b, c)
+        y = self.l1(y)
+        y = self.relu(y)
+        y = self.l2(y)
+        y = self.sig(y)
+        y = y.view(b, c, 1, 1)
+        return x * y.expand_as(x)
+
+class ChannelAttention(nn.Module):
+    def __init__(self, in_planes, ratio=16):
+        super(ChannelAttention, self).__init__()
+        self.avg_pool = nn.AdaptiveAvgPool2d(1)
+        self.max_pool = nn.AdaptiveMaxPool2d(1)
+        self.f1 = nn.Conv2d(in_planes, in_planes // ratio, 1, bias=False)
+        self.relu = nn.ReLU()
+        self.f2 = nn.Conv2d(in_planes // ratio, in_planes, 1, bias=False)
+        self.sigmoid = nn.Sigmoid()
+    def forward(self, x):
+        avg_out = self.f2(self.relu(self.f1(self.avg_pool(x))))
+        max_out = self.f2(self.relu(self.f1(self.max_pool(x))))
+        out = self.sigmoid(avg_out + max_out)
+        return out
+    
+class SpatialAttention(nn.Module):
+    def __init__(self, kernel_size=7):
+        super(SpatialAttention, self).__init__()
+        assert kernel_size in (3, 7), 'kernel size must be 3 or 7'
+        padding = 3 if kernel_size == 7 else 1
+        # (特征图的大小-算子的size+2*padding)/步长+1
+        self.conv = nn.Conv2d(2, 1, kernel_size, padding=padding, bias=False)
+        self.sigmoid = nn.Sigmoid()
+    def forward(self, x):
+        # 1*h*w
+        avg_out = torch.mean(x, dim=1, keepdim=True)
+        max_out, _ = torch.max(x, dim=1, keepdim=True)
+        x = torch.cat([avg_out, max_out], dim=1)
+        #2*h*w
+        x = self.conv(x)
+        #1*h*w
+        return self.sigmoid(x)
+    
+class CBAM(nn.Module):
+    def __init__(self, c1, c2, ratio=16, kernel_size=7):  # ch_in, ch_out, number, shortcut, groups, expansion
+        super(CBAM, self).__init__()
+        self.channel_attention = ChannelAttention(c1, ratio)
+        self.spatial_attention = SpatialAttention(kernel_size)
+    def forward(self, x):
+        out = self.channel_attention(x) * x
+        # c*h*w
+        # c*h*w * 1*h*w
+        out = self.spatial_attention(out) * out
+        return out
+
+# BiFPN 
+# 两个特征图add操作
+class BiFPN_Add2(nn.Module):
+    def __init__(self, c1, c2):
+        super(BiFPN_Add2, self).__init__()
+        # 设置可学习参数 nn.Parameter的作用是：将一个不可训练的类型Tensor转换成可以训练的类型parameter
+        # 并且会向宿主模型注册该参数 成为其一部分 即model.parameters()会包含这个parameter
+        # 从而在参数优化的时候可以自动一起优化
+        self.w = nn.Parameter(torch.ones(2, dtype=torch.float32), requires_grad=True)
+        self.epsilon = 0.0001
+        self.conv = nn.Conv2d(c1, c2, kernel_size=1, stride=1, padding=0)
+        self.silu = nn.SiLU()
+
+    def forward(self, x):
+        w = self.w
+        weight = w / (torch.sum(w, dim=0) + self.epsilon)
+        return self.conv(self.silu(weight[0] * x[0] + weight[1] * x[1]))
+
+
+# 三个特征图add操作
+class BiFPN_Add3(nn.Module):
+    def __init__(self, c1, c2):
+        super(BiFPN_Add3, self).__init__()
+        self.w = nn.Parameter(torch.ones(3, dtype=torch.float32), requires_grad=True)
+        self.epsilon = 0.0001
+        self.conv = nn.Conv2d(c1, c2, kernel_size=1, stride=1, padding=0)
+        self.silu = nn.SiLU()
+
+    def forward(self, x):
+        w = self.w
+        weight = w / (torch.sum(w, dim=0) + self.epsilon)  
+        # Fast normalized fusion
+        return self.conv(self.silu(weight[0] * x[0] + weight[1] * x[1] + weight[2] * x[2]))
+
+# 结合BiFPN 设置可学习参数 学习不同分支的权重
+# 两个分支concat操作
+class BiFPN_Concat2(nn.Module):
+    def __init__(self, dimension=1):
+        super(BiFPN_Concat2, self).__init__()
+        self.d = dimension
+        self.w = nn.Parameter(torch.ones(2, dtype=torch.float32), requires_grad=True)
+        self.epsilon = 0.0001
+ 
+    def forward(self, x):
+        w = self.w
+        weight = w / (torch.sum(w, dim=0) + self.epsilon)  # 将权重进行归一化
+        # Fast normalized fusion
+        x = [weight[0] * x[0], weight[1] * x[1]]
+        return torch.cat(x, self.d)
+ 
+ 
+# 三个分支concat操作
+class BiFPN_Concat3(nn.Module):
+    def __init__(self, dimension=1):
+        super(BiFPN_Concat3, self).__init__()
+        self.d = dimension
+        # 设置可学习参数 nn.Parameter的作用是：将一个不可训练的类型Tensor转换成可以训练的类型parameter
+        # 并且会向宿主模型注册该参数 成为其一部分 即model.parameters()会包含这个parameter
+        # 从而在参数优化的时候可以自动一起优化
+        self.w = nn.Parameter(torch.ones(3, dtype=torch.float32), requires_grad=True)
+        self.epsilon = 0.0001
+ 
+    def forward(self, x):
+        w = self.w
+        weight = w / (torch.sum(w, dim=0) + self.epsilon)  # 将权重进行归一化
+        # Fast normalized fusion
+        x = [weight[0] * x[0], weight[1] * x[1], weight[2] * x[2]]
+        return torch.cat(x, self.d)
+#SimAM
+class SimAM(torch.nn.Module):
+    def __init__(self, channels=None, out_channels=None, e_lambda=1e-4):
+        super(SimAM, self).__init__()
+
+        self.activaton = nn.Sigmoid()
+        self.e_lambda = e_lambda
+
+    def __repr__(self):
+        s = self.__class__.__name__ + '('
+        s += ('lambda=%f)' % self.e_lambda)
+        return s
+
+    @staticmethod
+    def get_module_name():
+        return "simam"
+
+    def forward(self, x):
+        b, c, h, w = x.size()
+
+        n = w * h - 1
+
+        x_minus_mu_square = (x - x.mean(dim=[2, 3], keepdim=True)).pow(2)
+        y = x_minus_mu_square / (4 * (x_minus_mu_square.sum(dim=[2, 3], keepdim=True) / n + self.e_lambda)) + 0.5
+
+        return x * self.activaton(y)
+
+class DCNv1Conv(nn.Module):
+    default_act = nn.SiLU()
+
+    def __init__(self, c1, c2, k=3, s=1, p=None, g=1, d=1, act=True):
+        super().__init__()
+        if p is None:
+            p = k // 2
+
+        self.k = k
+        self.s = s
+        self.p = p
+        self.d = d
+        self.g = g
+
+        self.weight = nn.Parameter(torch.empty(c2, c1 // g, k, k))
+        self.bias = None
+
+        self.offset = nn.Conv2d(
+            c1, 2 * k * k, kernel_size=k, stride=s, padding=p, dilation=d
+        )
+
+        self.bn = nn.BatchNorm2d(c2)
+        self.act = self.default_act if act is True else act if isinstance(act, nn.Module) else nn.Identity()
+
+        nn.init.kaiming_uniform_(self.weight, a=1)
+        nn.init.constant_(self.offset.weight, 0.)
+        nn.init.constant_(self.offset.bias, 0.)
+
+    def forward(self, x):
+        offset = self.offset(x)
+        x = deform_conv2d(
+            input=x,
+            offset=offset,
+            weight=self.weight,
+            bias=self.bias,
+            stride=(self.s, self.s),
+            padding=(self.p, self.p),
+            dilation=(self.d, self.d),
+            mask=None
+        )
+        return self.act(self.bn(x))
+    
+class DCNv2Conv(nn.Module):
+    default_act = nn.SiLU()
+
+    def __init__(self, c1, c2, k=3, s=1, p=None, g=1, d=1, act=True):
+        super().__init__()
+        if p is None:
+            p = k // 2
+
+        self.k = k
+        self.s = s
+        self.p = p
+        self.d = d
+        self.g = g
+
+        self.weight = nn.Parameter(torch.empty(c2, c1 // g, k, k))
+        self.bias = None
+
+        self.offset = nn.Conv2d(
+            c1, 2 * k * k, kernel_size=k, stride=s, padding=p, dilation=d
+        )
+        self.mask = nn.Conv2d(
+            c1, 1 * k * k, kernel_size=k, stride=s, padding=p, dilation=d
+        )
+
+        self.bn = nn.BatchNorm2d(c2)
+        self.act = self.default_act if act is True else act if isinstance(act, nn.Module) else nn.Identity()
+
+        nn.init.kaiming_uniform_(self.weight, a=1)
+        nn.init.constant_(self.offset.weight, 0.)
+        nn.init.constant_(self.offset.bias, 0.)
+        nn.init.constant_(self.mask.weight, 0.)
+        nn.init.constant_(self.mask.bias, 0.)
+
+    def forward(self, x):
+        offset = self.offset(x)
+        mask = torch.sigmoid(self.mask(x))
+        x = deform_conv2d(
+            input=x,
+            offset=offset,
+            weight=self.weight,
+            bias=self.bias,
+            stride=(self.s, self.s),
+            padding=(self.p, self.p),
+            dilation=(self.d, self.d),
+            mask=mask
+        )
+        return self.act(self.bn(x))
+
+import torch
+import torch.nn as nn
+import torch
+import torch.nn as nn
+
+class SpaceToDepth(nn.Module):
+    def __init__(self, block_size=2):
+        super().__init__()
+        self.block_size = block_size
+
+    def forward(self, x):
+        bs = self.block_size
+        B, C, H, W = x.shape
+        assert H % bs == 0 and W % bs == 0, f"SpaceToDepth expects even H,W, got {H}x{W}"
+
+        # [B, C, H, W] -> [B, 4C, H/2, W/2]
+        x = x.view(B, C, H // bs, bs, W // bs, bs)
+        x = x.permute(0, 1, 3, 5, 2, 4).contiguous()
+        x = x.view(B, C * bs * bs, H // bs, W // bs)
+        return x
+
+
+class SPDConv(nn.Module):
+    """
+    SPDConv = SpaceToDepth(2) + Conv(stride=1)
+    用来替换原始 stride=2 的下采样卷积
+    """
+    def __init__(self, c1, c2, k=3, s=1, p=None, g=1, d=1, act=True):
+        super().__init__()
+        self.spd = SpaceToDepth(2)
+
+        # 关键：这里必须用关键字参数，避免 act 传到 dilation
+        self.conv = Conv(c1 * 4, c2, k=k, s=1, p=p, g=g, d=d, act=act)
+
+    def forward(self, x):
+        x = self.spd(x)
+        x = self.conv(x)
+        return x
